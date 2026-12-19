@@ -3,7 +3,7 @@
 PythonReports evaluates template expressions as Python,
 with the names of the report in scope.  s-reports evaluates them
 as Starlark: a language that reads like Python but has no imports,
-no ``**``, no ``is``, no lambdas, and a smaller set of builtins.
+no ``**``, no ``is``, and a smaller set of builtins.
 The two engines also look names up in a different order, and a few
 of the names they share do not mean quite the same thing.
 
@@ -53,12 +53,12 @@ UNFINAL = ("VERTICAL_POSITION", "VERTICAL_SPACE")
 SR_PREDEFINED = PREDEFINED + ("BUILD_TIME", "FINAL")
 
 # The global names of s-reports expressions: Starlark builtins,
-# the two modules, and the engine's own functions.
+# the three modules, and the engine's own functions.
 SR_GLOBALS = frozenset(("abs", "all", "any", "bool", "bytes", "chr",
     "decimal", "dict", "dir", "enumerate", "fail", "float", "format",
     "getattr", "hasattr", "hash", "int", "len", "list", "math", "max",
-    "min", "ord", "quantize", "range", "repr", "reversed", "round", "set",
-    "sorted", "str", "strftime", "time", "tuple", "type", "zip"))
+    "min", "ord", "quantize", "range", "regex", "repr", "reversed", "round",
+    "set", "sorted", "str", "strftime", "time", "tuple", "type", "zip"))
 
 # What s-reports's math module holds.
 SR_MATH = frozenset(("ceil", "floor", "round", "mod", "pow", "sqrt",
@@ -87,6 +87,32 @@ _RENAMED_BUILTINS = {
     "unichr": "chr",
     "frozenset": "set",
 }
+
+# Builtins that iterate over their arguments, mapped to the positions
+# of the arguments they iterate over, or to None for every argument.
+# min() and max() iterate over an argument only when they take one.
+_ITERATING = {
+    "all": (0,),
+    "any": (0,),
+    "enumerate": (0,),
+    "filter": (1,),
+    "frozenset": (0,),
+    "list": (0,),
+    "map": (1,),
+    "reversed": (0,),
+    "set": (0,),
+    "sorted": (0,),
+    "sum": (0,),
+    "tuple": (0,),
+    "zip": None,
+}
+
+# Tests of a string that are made of a character more often than of
+# a word.  A comprehension that calls one on its loop variable iterates
+# over the characters of a string.  Other string methods, such as strip
+# or upper, are as common on the items of a list of strings.
+_TEXT_METHODS = frozenset(("isalnum", "isalpha", "isascii", "isdecimal",
+    "isdigit", "islower", "isnumeric", "isprintable", "isspace", "isupper"))
 
 # Attributes of a datetime value, which hint at a record field's type.
 _TIME_ATTRIBUTES = frozenset(("year", "month", "day", "hour", "minute",
@@ -181,8 +207,14 @@ class Names(object):
             dotted path they import.
         records: record field names, mapped to a list of hints about
             the field's type: "object", "list", "datetime", "decimal",
-            "int", and "nullable" for a field the expressions test
-            for None or for truth.
+            "int", "nullable" for a field the expressions test for None,
+            and "truth" for one they test for truth.
+        reads: record field names, mapped to how many times
+            the expressions read the field.
+        truth_tests: record field names, mapped to how many of those
+            reads test the field for truth and do nothing else with it.
+        null_tests: record field names, mapped to how many of those
+            reads compare the field with None and do nothing else with it.
 
     """
 
@@ -193,6 +225,9 @@ class Names(object):
         self.groups = set()
         self.imports = {}
         self.records = {}
+        self.reads = {}
+        self.truth_tests = {}
+        self.null_tests = {}
 
     def is_predefined(self, name):
         """Return True if the name is a predefined variable."""
@@ -216,6 +251,32 @@ class Names(object):
         _hints = self.records.setdefault(name, [])
         if kind and (kind not in _hints):
             _hints.append(kind)
+
+    def read(self, name):
+        """Register one read of a record field."""
+        self.hint(name)
+        self.reads[name] = self.reads.get(name, 0) + 1
+
+    def test(self, name):
+        """Register a read of a record field that tests it for truth."""
+        self.hint(name, "truth")
+        self.truth_tests[name] = self.truth_tests.get(name, 0) + 1
+
+    def test_null(self, name):
+        """Register a read of a record field that compares it with None."""
+        self.hint(name, "nullable")
+        self.null_tests[name] = self.null_tests.get(name, 0) + 1
+
+    def only_tested(self, name):
+        """Return True if a record field is read only to be tested.
+
+        Such a field is tested for truth at least once,
+        and every other read of it compares it with None.
+
+        """
+        _truth = self.truth_tests.get(name, 0)
+        return (_truth > 0) and (_truth + self.null_tests.get(name, 0)
+            >= self.reads.get(name, 0))
 
 class Translation(object):
 
@@ -265,6 +326,7 @@ class Translator(object):
                 the whole expression, such as "list" for the data
                 of a subreport, or a list of them, one for each value
                 a format takes, as `format_hints` returns.
+                "truth" says that the expression is a condition.
 
         """
         _text = source.strip()
@@ -273,9 +335,9 @@ class Translator(object):
             return Translation(source, None, [
                 "the expression does not parse as Python, "
                 "so it is copied unchanged"], False)
-        if hint:
-            _Rewriter(self.names, False).hint_values(_tree, hint)
         _rewriter = _Rewriter(self.names, deferred)
+        if hint:
+            _rewriter.hint_values(_tree, hint)
         _tree = _rewriter.visit(_tree)
         ast.fix_missing_locations(_tree)
         return Translation(source, _tree, _rewriter.notes, _rewriter.final)
@@ -309,6 +371,37 @@ def _call(func, args=(), keywords=()):
         func = _name(func)
     return ast.Call(func=func, args=list(args), keywords=list(keywords))
 
+def _iterated(node):
+    """Return the arguments that a call to a builtin iterates over."""
+    _id = node.func.id
+    if _id in ("min", "max"):
+        return node.args if len(node.args) == 1 else []
+    if _id not in _ITERATING:
+        return []
+    _positions = _ITERATING[_id]
+    if _positions is None:
+        return list(node.args)
+    return [node.args[_idx] for _idx in _positions if _idx < len(node.args)]
+
+def _holds_text(node, target):
+    """Return True if a comprehension tests a target as a character.
+
+    Parameters:
+        node: the comprehension.
+        target: the target of one of its generators.
+
+    """
+    if not isinstance(target, ast.Name):
+        return False
+    for _item in ast.walk(node):
+        if isinstance(_item, ast.Call) \
+        and isinstance(_item.func, ast.Attribute) \
+        and isinstance(_item.func.value, ast.Name) \
+        and (_item.func.value.id == target.id) \
+        and (_item.func.attr in _TEXT_METHODS):
+            return True
+    return False
+
 def _dotted(node):
     """Return the dotted name an Attribute chain spells, or None."""
     _parts = []
@@ -336,6 +429,9 @@ class _Rewriter(ast.NodeTransformer):
         # as in sorted(items, key=len): a builtin named there
         # is the builtin, and not a record field of that name.
         self.function_value = False
+        # The ids of and and or operations whose value is tested
+        # for truth, so that their last operand is tested as well.
+        self.tested = set()
 
     def note(self, text):
         """Record a note once."""
@@ -401,7 +497,7 @@ class _Rewriter(ast.NodeTransformer):
 
     def record(self, field):
         """Return a node reading a record field."""
-        self.names.hint(field)
+        self.names.read(field)
         if self.deferred:
             return _attribute(self.finally_("THIS"), field)
         if self.names.reserved(field) or (field in STARLARK_KEYWORDS) \
@@ -421,8 +517,12 @@ class _Rewriter(ast.NodeTransformer):
             hint: a hint for a field that is the whole expression,
                 or a list of hints, one for each value of a tuple,
                 or for the whole expression if the list has one item.
+                "truth" says that the expression is tested for truth.
 
         """
+        if hint == "truth":
+            self.truth(node)
+            return
         if isinstance(hint, str):
             _pairs = [(node, hint)]
         elif isinstance(node, ast.Tuple):
@@ -434,6 +534,28 @@ class _Rewriter(ast.NodeTransformer):
         for (_item, _kind) in _pairs:
             if _kind and self.is_record(_item):
                 self.names.hint(_item.id, _kind)
+
+    def truth(self, node):
+        """Note the record fields that a test for truth reads as they are.
+
+        A field read as it is, bare or through THIS, is tested and
+        nothing else.  The operands of and, or, and a conditional
+        expression are tested in turn, when their result is.
+
+        """
+        if self.is_record(node):
+            self.names.test(node.id)
+        elif isinstance(node, ast.Attribute) and self.is_this(node.value):
+            self.names.test(node.attr)
+        elif isinstance(node, ast.Subscript) and self.is_this(node.value) \
+        and isinstance(node.slice, ast.Constant) \
+        and isinstance(node.slice.value, str):
+            self.names.test(node.slice.value)
+        elif isinstance(node, ast.BoolOp):
+            self.tested.add(id(node))
+        elif isinstance(node, ast.IfExp):
+            self.truth(node.body)
+            self.truth(node.orelse)
 
     def is_this(self, node):
         """Return True if the node reads THIS."""
@@ -449,7 +571,7 @@ class _Rewriter(ast.NodeTransformer):
             self.names.hint(_base.id, "datetime"
                 if node.attr in _TIME_ATTRIBUTES else "object")
         elif self.is_this(_base):
-            self.names.hint(node.attr)
+            self.names.read(node.attr)
         if node.attr == "microsecond":
             self.note("time values in s-reports have .nanosecond "
                 "rather than .microsecond")
@@ -467,39 +589,56 @@ class _Rewriter(ast.NodeTransformer):
                 self.names.hint(_base.id, "object")
         elif self.is_this(_base) and isinstance(_index, ast.Constant) \
         and isinstance(_index.value, str):
-            self.names.hint(_index.value)
+            self.names.read(_index.value)
         return self.generic_visit(node)
 
     # -- tests for truth -------------------------------------------------
 
     def visit_IfExp(self, node):
         """Visit a conditional, noting a record field it tests."""
-        self.hint_values(node.test, "nullable")
+        self.truth(node.test)
         return self.generic_visit(node)
 
     def visit_BoolOp(self, node):
         """Visit and or or, noting the record fields it tests."""
         for _value in node.values[:-1]:
-            self.hint_values(_value, "nullable")
+            self.truth(_value)
+        if id(node) in self.tested:
+            self.truth(node.values[-1])
         return self.generic_visit(node)
 
     def visit_UnaryOp(self, node):
         """Visit a unary operator, noting a record field that not tests."""
         if isinstance(node.op, ast.Not):
-            self.hint_values(node.operand, "nullable")
+            self.truth(node.operand)
         return self.generic_visit(node)
 
     # -- scopes of their own ---------------------------------------------
 
     def comprehension(self, node):
-        """Visit a comprehension with its targets bound."""
+        """Visit a comprehension with its targets bound.
+
+        A record field that a comprehension iterates over is a list,
+        unless the comprehension tests what it gets from it as a character,
+        and one that its conditions read as it is is tested for truth.
+
+        """
         _bound = set()
         for _generator in node.generators:
             for _target in ast.walk(_generator.target):
                 if isinstance(_target, ast.Name):
                     _bound.add(_target.id)
+        for _generator in node.generators:
+            _iter = _generator.iter
+            if not ((isinstance(_iter, ast.Name) and (_iter.id in _bound))
+                or _holds_text(node, _generator.target)
+            ):
+                self.hint_values(_iter, "list")
         self.bound.append(_bound)
         try:
+            for _generator in node.generators:
+                for _condition in _generator.ifs:
+                    self.truth(_condition)
             return self.generic_visit(node)
         finally:
             self.bound.pop()
@@ -524,8 +663,7 @@ class _Rewriter(ast.NodeTransformer):
         return ast.ListComp(elt=node.elt, generators=node.generators)
 
     def visit_Lambda(self, node):
-        """Note a lambda, which s-reports has not got."""
-        self.note("s-reports expressions have no lambdas")
+        """Visit a lambda with its arguments bound."""
         _bound = set(_arg.arg for _arg in node.args.args)
         self.bound.append(_bound)
         try:
@@ -564,8 +702,9 @@ class _Rewriter(ast.NodeTransformer):
                 continue
             _pair = _operands[_idx:_idx + 2]
             for (_one, _other) in (_pair, _pair[::-1]):
-                if isinstance(_other, ast.Constant) and (_other.value is None):
-                    self.hint_values(_one, "nullable")
+                if isinstance(_other, ast.Constant) \
+                and (_other.value is None) and self.is_record(_one):
+                    self.names.test_null(_one.id)
 
     def visit_BinOp(self, node):
         """Rewrite ** and % formats, and fold ITEM_NUMBER offsets."""
@@ -780,6 +919,8 @@ class _Rewriter(ast.NodeTransformer):
     def builtin_call(self, node):
         """Rewrite a call to a Python builtin."""
         _id = node.func.id
+        for _arg in _iterated(node):
+            self.hint_values(_arg, "list")
         (_args, _keywords) = self.arguments_of(node)
         if _id in _RENAMED_BUILTINS:
             return _call(_RENAMED_BUILTINS[_id], _args, _keywords)

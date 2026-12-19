@@ -116,10 +116,15 @@ with ``migrate:``.  These are the things to look at most often:
   expressions read.  With ``--records``, a JSON array or NDJSON file
   of sample records, the types come from the data; without it, they
   are guessed from how the expressions use the fields.  A field that
-  the expressions test for None or for truth is declared nullable.
-* Data.  s-reports reads its records from JSON rather than from
-  Python objects, so the program that built reports has to write
-  its data as JSON instead.
+  the expressions iterate over is declared a list, and one they only
+  test for truth, or for None as well, a bool.  A field they test
+  for None or for truth is declared nullable.
+* Data.  The s-reports command line reads records from JSON.
+  A program passes the records it gave PythonReports to
+  ``sr.api.build_records``: mappings, named tuples, dataclasses,
+  or other objects.  s-reports reads the attributes an object holds,
+  so a property does not run, and a relationship that an ORM has not
+  loaded is left out.  A time of day, bytes, and a set are refused.
 * Expressions.  s-reports evaluates Starlark rather than Python.
   The converter rewrites what has a Starlark counterpart, and notes
   what has none, such as names from ``import`` elements.
@@ -130,7 +135,27 @@ with ``migrate:``.  These are the things to look at most often:
   and s-reports prints ``None``.  A field that shows a variable prints
   only when the value is not None.
 * Inline subreports.  s-reports runs an inline subreport without a page
-  header or footer of its own.
+  header or footer of its own.  The converter puts those of an embedded
+  subreport on a block of one column, where the header repeats on every
+  page and the footer is not drawn on the last one.  Where the layout
+  has columns with styles, which s-reports would apply to the bands
+  of the block, the header becomes a title and the footer a summary.
+  A subreport template that runs inline has to be changed by hand.
+* Empty subreports.  PythonReports skips a subreport with no data,
+  and s-reports prints its title and summary, so the converter adds
+  the data to the subreport's ``when``.
+* Page ejects.  PythonReports skips an eject on a page that holds
+  nothing yet.  The converter adds ``VERTICAL_POSITION > 0`` to the
+  ``when`` of a page eject that has no ``require``.  Both engines stop
+  at the first eject whose ``when`` holds, so an eject after that one
+  gets the negation of its ``when``, and is commented out where that
+  page eject has no ``when``.
+* The right margin.  s-reports refuses a mark past a margin, where
+  PythonReports drew it.  A field, an image, a line, or a rectangle
+  that reaches past the right edge of its band is narrowed to end there.
+* Bar codes.  PythonReports gives a 1-D bar code wider quiet zones than
+  s-reports does, so the converter moves the edge the symbol is aligned
+  to, keeping the bars in place.
 
 .. _External hyperlink targets:
 

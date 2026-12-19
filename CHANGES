@@ -1,6 +1,28 @@
 PythonReports release history
 =============================
 
+version 1.0.2 (unreleased)
+--------------------------
+
+pr2sr requires s-reports 0.4.0.
+
+pr2sr template: keep 1-D bar codes where PythonReports drew them,
+put the page header and footer of an embedded subreport on a block
+of one column, skip subreports with empty data, skip page ejects
+on a page that holds nothing yet, and narrow boxes that reach past
+the right margin.
+
+pr2sr template: declare a record field that the expressions iterate over
+a list, and one they only test for truth a bool.
+
+pr2sr template: keep lambdas without a note, reach a record field named
+regex through THIS, and say how to change an inline subreport template
+with a page header or footer.
+
+pr2sr printout: add convert_tree() to convert a printout in memory,
+reuse the font faces s-reports keeps, and create missing directories
+of the output file.
+
 version 1.0.1 (24-oct-2026)
 ---------------------------
 

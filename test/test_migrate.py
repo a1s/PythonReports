@@ -115,6 +115,14 @@ class ExpressionTests(unittest.TestCase):
         self.check("type == 'A'", "THIS.type == 'A'")
         self.check("str(type)", "str(THIS.type)")
         self.check("load", "THIS['load']")
+        # A module of s-reports since 0.4.0.
+        self.check("regex + 'x'", "THIS.regex + 'x'")
+
+    def test_lambda(self):
+        _result = translate("sorted(items, key=lambda item: item.no)")
+        self.assertEqual(_result.text,
+            "sorted(items, key=lambda item: item.no)")
+        self.assertEqual(_result.notes, [])
 
     def test_percent_with_width(self):
         self.check("'%5.2f' % amount", "format('%5.2f', amount)")
@@ -184,9 +192,54 @@ class ExpressionTests(unittest.TestCase):
         _translator.translate("shown", hint="nullable")
         self.assertEqual(_names.records, {"amount": ["decimal"],
             "fee": ["decimal"], "qty": ["int"], "price": ["decimal"],
-            "due": ["nullable"], "paid": ["nullable"], "note": ["nullable"],
-            "flag": ["nullable"], "gone": ["nullable"], "number": ["int"],
+            "due": ["nullable"], "paid": ["nullable"], "note": ["truth"],
+            "flag": ["truth"], "gone": ["truth"], "number": ["int"],
             "total": ["decimal"], "shown": ["nullable"]})
+
+    def test_iterated_fields(self):
+        _names = Names()
+        _translator = Translator(_names)
+        for _source in ("[_line.text for _line in lines]",
+            "sorted(request_items, key=lambda item: item.no)",
+            "list(zip(left, right))", "max(sizes) + max(one, two)",
+            "[_cell for _row in rows for _cell in _row]",
+        ):
+            _translator.translate(_source)
+        self.assertEqual(_names.records, {"lines": ["list"],
+            "request_items": ["list"], "left": ["list"], "right": ["list"],
+            "sizes": ["list"], "one": [], "two": [], "rows": ["list"]})
+
+    def test_iterated_text(self):
+        _names = Names()
+        _translator = Translator(_names)
+        # The loop variable tested as a character: the field holds text.
+        _translator.translate("any(_ch.isdigit() for _ch in code)")
+        _translator.translate("[_ch for _ch in name if _ch.isupper()]")
+        # Methods that a list has as well tell nothing.
+        _translator.translate("[_item.count(0) for _item in rows]")
+        # Other string methods are as common on a list of strings.
+        _translator.translate("', '.join([_tag.strip() for _tag in tags])")
+        _translator.translate("[_line.upper() for _line in lines]")
+        self.assertEqual(_names.records, {"code": [], "name": [],
+            "rows": ["list"], "tags": ["list"], "lines": ["list"]})
+
+    def test_truth_tests(self):
+        _names = Names()
+        _translator = Translator(_names)
+        _translator.translate("res2pat", hint="truth")
+        _translator.translate("'!' if cito else ''")
+        _translator.translate("a and (b or c)", hint="truth")
+        _translator.translate("checked is not None and checked",
+            hint="truth")
+        _translator.translate("[_row for _row in rows if wanted]")
+        _translator.translate("name if name else '-'")
+        _translator.translate("due is None")
+        for _name in ("res2pat", "cito", "a", "b", "c", "checked", "wanted"):
+            self.assertTrue(_names.only_tested(_name), _name)
+        # Read for its value, iterated over, or only compared with None.
+        for _name in ("name", "rows", "due"):
+            self.assertFalse(_names.only_tested(_name), _name)
+        self.assertEqual(_names.records["checked"], ["truth", "nullable"])
 
     def test_printf_spec(self):
         self.assertEqual(printf_spec(">8.2f")[0], "%8.2f")
@@ -271,6 +324,94 @@ XREF = """<report>
 </report>
 """
 
+# 180 mm between the margins.
+RULES = """<report>
+ <font name="f" typeface="Arial" size="10" />
+ <layout width="220mm" height="300mm" leftmargin="20mm" rightmargin="20mm">
+  <style font="f" />
+  <embedded name="rows">
+   <header><box height="12" />
+    <field expr="'head'"><box width="50" height="12" /></field>
+   </header>
+   <footer><box height="12" />
+    <field expr="'foot'"><box width="50" height="12" /></field>
+   </footer>
+   <detail><box height="12" />
+    <field expr="text"><box width="50" height="12" /></field>
+   </detail>
+  </embedded>
+  <embedded name="wide">
+   <header><box height="12" />
+    <field expr="'head'"><box width="50" height="12" /></field>
+   </header>
+   <columns count="2" />
+   <detail><box height="12" />
+    <field expr="text"><box width="50" height="12" /></field>
+   </detail>
+  </embedded>
+  <group name="person" expr="name">
+   <title><box height="12" />
+    <eject when="person_COUNT &gt; 0 or urgent" />
+    <field expr="name"><box width="50" height="12" /></field>
+   </title>
+   <detail><box height="24" />
+    <eject require="30" />
+    <field expr="age"><box x="161mm" width="30mm" height="12" /></field>
+    <field expr="'gone'"><box x="181mm" width="10mm" height="12" /></field>
+    <barcode type="Code128" expr="code" module="11.5"><box x="10" /></barcode>
+    <barcode type="Code39" expr="code"><box x="10" /></barcode>
+    <barcode type="2of5i" expr="'%04d' % number">
+     <box x="200" width="100" halign="right" />
+    </barcode>
+    <subreport seq="1" embedded="rows" data="lines" when="shown" />
+    <subreport seq="2" embedded="wide" data="[THIS]" />
+    <field expr="'!'"><box x="100" width="10" height="12" />
+     <style printwhen="cito" />
+    </field>
+   </detail>
+  </group>
+ </layout>
+</report>
+"""
+
+EJECTS = """<report>
+ <font name="f" typeface="Arial" size="10" />
+ <layout width="220mm" height="300mm">
+  <style font="f" />
+  <detail><box height="12" />
+   <eject when="first" />
+   <eject type="column" when="second" />
+   <field expr="text"><box width="50" height="12" /></field>
+  </detail>
+  <summary><box height="12" />
+   <eject />
+   <eject type="column" when="third" />
+  </summary>
+ </layout>
+</report>
+"""
+
+STYLED_COLUMNS = """<report>
+ <font name="f" typeface="Arial" size="10" />
+ <font name="small" typeface="Arial" size="6" />
+ <layout width="220mm" height="300mm">
+  <style font="f" />
+  <embedded name="rows">
+   <header><box height="12" />
+    <field expr="'head'"><box width="50" height="12" /></field>
+   </header>
+   <columns count="1"><style font="small" /></columns>
+   <detail><box height="12" />
+    <field expr="text"><box width="50" height="12" /></field>
+   </detail>
+  </embedded>
+  <detail><box height="12" />
+   <subreport seq="1" embedded="rows" data="lines" />
+  </detail>
+ </layout>
+</report>
+"""
+
 class TemplateTests(unittest.TestCase):
 
     """Templates into s-reports templates"""
@@ -333,6 +474,76 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("summary height=20 {", _text)
         self.assertEqual(self.validate(_text, warnings=True), [])
 
+    def test_rules(self):
+        _result = template.convert(self.write("r.prt", RULES))
+        _text = flat(_result.text)
+        _rows = _text[_text.index("embedded \"rows\""):
+            _text.index("embedded \"wide\"")]
+        _wide = _text[_text.index("embedded \"wide\""):
+            _text.index("group \"person\"")]
+        # A repeating header and footer go on a block of one column,
+        # unless the layout has columns of its own.
+        self.assertIn("columns count=1 {", _rows)
+        self.assertNotIn("title", _rows)
+        self.assertNotIn("summary", _rows)
+        self.assertIn("title height=12 {", _wide)
+        self.assertNotIn("count=1", _wide)
+        # A page eject waits for something on the page.
+        self.assertIn("eject when=\"(person_COUNT > 0 or urgent) and "
+            "VERTICAL_POSITION > 0\"", _text)
+        self.assertIn("eject require=30\n", _text)
+        # An empty subreport is skipped.
+        self.assertIn("subreport seq=1 embedded=\"rows\" data=\"lines\" "
+            "when=\"shown and lines\"", _text)
+        self.assertIn("embedded=\"wide\" data=\"[THIS]\" inline=#true", _text)
+        # Narrowed to end at the margin, or left out.
+        self.assertIn("field expr=\"age\" left=\"161mm\" width=53.858 ",
+            _text)
+        self.assertIn("/-field text=\"gone\"", _text)
+        # Quiet zones of 22 modules at 11.5 mil, 10 for Code39 at 10 mil,
+        # and 25 for 2of5i at 10 mil.
+        self.assertIn("barcode type=\"Code128\" expr=\"code\" "
+            "module=\"11.5mil\" paper=\"#FFFFFF\" left=19.936 ", _text)
+        self.assertIn("barcode type=\"Code39\" expr=\"code\" "
+            "paper=\"#FFFFFF\" left=10 ", _text)
+        self.assertIn("left=200 width=89.2 halign=\"right\"", _text)
+        # A field tested for truth may be null, which tests false.
+        for _name in ("urgent", "shown", "cito"):
+            self.assertIn("member \"%s\" type=\"bool\" nullable=#true\n"
+                % _name, _text)
+        self.assertIn("member \"lines\" type=\"list\"", _text)
+        self.assertIn("member \"age\"\n", _text)
+        # The guesses to check are named.
+        self.assertTrue(any(("is a list: lines." in _note.message)
+            and ("is a bool: urgent, cito, shown." in _note.message)
+            for _note in _result.notes), _result.notes)
+        self.assertEqual(self.validate(_text), [])
+
+    def test_eject_selection(self):
+        _text = flat(template.convert(self.write("e.prt", EJECTS)).text)
+        # PythonReports stops at the first eject whose when holds,
+        # and does nothing on an empty page.
+        self.assertIn("eject when=\"first and VERTICAL_POSITION > 0\"\n",
+            _text)
+        self.assertIn("eject type=\"column\" when=\"second and not first\"\n",
+            _text)
+        # Never reached after a page eject that has no when.
+        self.assertIn("eject when=\"VERTICAL_POSITION > 0\"\n", _text)
+        self.assertIn("/-eject type=\"column\" when=\"third\"\n", _text)
+        self.assertEqual(self.validate(_text), [])
+
+    def test_styled_columns(self):
+        _result = template.convert(self.write("s.prt", STYLED_COLUMNS))
+        _text = flat(_result.text)
+        # s-reports would apply the styles of the block to the header.
+        _rows = _text[_text.index("embedded \"rows\""):
+            _text.index("subreport seq=1")]
+        self.assertIn("title height=12 {", _rows)
+        self.assertNotIn("header", _rows)
+        self.assertTrue(any("its columns have styles" in _note.message
+            for _note in _result.notes), _result.notes)
+        self.assertEqual(self.validate(_text), [])
+
     def test_sakila(self):
         _result = template.convert(os.path.join(HERE, "sakila.prt"))
         _text = flat(_result.text)
@@ -384,11 +595,14 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(_main.subreports, [("subsub.prt", "subsub.kdl")])
         self.assertIn("subreport seq=-3 embedded=\"loop\" data=\"sub\"",
             _main.text)
-        # An embedded subreport runs inline, where a header is a title.
+        # An embedded subreport runs inline, where a header and a footer
+        # go on a block of one column.
         self.assertIn("embedded \"loop\" {", _main.text)
+        self.assertIn("columns count=1 {", _main.text)
         self.assertIn("inline=#true", _main.text)
         self.assertIn("header height=7 {", _main.text)
-        self.assertTrue(any("page header and footer" in _note.message
+        self.assertTrue(any(("page header and footer" in _note.message)
+            and ("columns count=1" in _note.message)
             for _note in _main.notes))
         self.assertEqual(self.validate(_sub.text, "subsub.kdl"), [])
         # subsub.prt runs inline and has a header and a footer,
@@ -442,6 +656,15 @@ class CliTests(unittest.TestCase):
         self.assertIn("a.prt: not written: ", _text)
         self.assertTrue(os.path.isfile(self.path("b.kdl")))
 
+    def test_output_directories_are_made(self):
+        with io.open(self.path("a.prt"), "w", encoding="utf-8") as _file:
+            _file.write(GEOMETRY)
+        _out = os.path.join(self.directory, "sr", "a", "a.kdl")
+        (_status, _text) = self.run_cli("template", self.path("a.prt"),
+            "-o", _out)
+        self.assertEqual(_status, 0, _text)
+        self.assertTrue(os.path.isfile(_out))
+
 PRINTOUT = """<printout name="test">
  <font name="f" typeface="Arial" size="10" />
  <data name="pic" encoding="base64">%(png)s</data>
@@ -491,6 +714,7 @@ class PrintoutTests(unittest.TestCase):
         self.directory = tempfile.mkdtemp()
         import base64
         _path = os.path.join(self.directory, "test.prp")
+        self.source = _path
         with io.open(_path, "w", encoding="utf-8", newline="\n") as _file:
             _file.write(PRINTOUT % {"png": base64.b64encode(png(2, 3))
                 .decode("ascii")})
@@ -555,6 +779,21 @@ class PrintoutTests(unittest.TestCase):
         _xref = self.marks["xref8"]
         self.assertEqual(_xref.target, "o1")
         self.assertEqual(_xref.marks[0].box.x, 100)
+
+    def test_tree(self):
+        from PythonReports import printout as prp
+        _result = self.module.convert_tree(prp.load(self.source),
+            datetime.datetime(2024, 1, 2, 3, 4, 5), self.directory)
+        self.assertEqual(_result.printout, self.result.printout)
+
+    def test_output_directories_are_made(self):
+        _out = os.path.join(self.directory, "sr", "test", "test.srp.jsonl")
+        _stderr = io.StringIO()
+        with contextlib.redirect_stderr(_stderr):
+            _status = cli.main(["printout", self.source, "-o", _out,
+                "--build-time", "2024-01-02T03:04:05Z"])
+        self.assertEqual(_status, 0, _stderr.getvalue())
+        self.assertTrue(os.path.isfile(_out))
 
     def test_written_and_read(self):
         from pathlib import Path

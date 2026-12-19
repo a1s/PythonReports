@@ -138,6 +138,7 @@ def _template_command(args):
             _status = 1
             continue
         try:
+            _make_parent(_out)
             with io.open(_out, "w", encoding="utf-8", newline="\n") \
             as _file:
                 _file.write(_result.text)
@@ -203,9 +204,14 @@ def _printout_command(args):
             continue
         try:
             _result = convert(_source, _built)
-            _write_printout(_result.printout, _out)
         except Exception as _error:
             _report(_source, "not converted: %s" % _error)
+            _status = 1
+            continue
+        try:
+            _write_printout(_result.printout, _out)
+        except Exception as _error:
+            _report(_source, "not written: %s" % _error)
             _status = 1
             continue
         _report(_source, "written to %s" % _out)
@@ -213,9 +219,16 @@ def _printout_command(args):
             _report(_source, _note)
     return _status
 
+def _make_parent(path):
+    """Create the directories an output file goes in, where it has none."""
+    _directory = os.path.dirname(path)
+    if _directory:
+        os.makedirs(_directory, exist_ok=True)
+
 def _write_printout(printout, path):
     """Write an s-reports printout in the format the file extension names."""
     from pathlib import Path
+    _make_parent(path)
     _path = Path(path)
     _name = _path.name.lower()
     if _name.endswith(".pdf"):

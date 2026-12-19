@@ -305,6 +305,20 @@ def _conjunction(*texts):
         _parts.append(_text)
     return " and ".join(_parts)
 
+def _negation(text):
+    """Return a converted expression negated with not.
+
+    The expression is put in parentheses unless it is a name,
+    an attribute, an item, a call, or a constant.
+
+    """
+    _tree = _tree_of(text)
+    if not isinstance(_tree, (ast.Name, ast.Attribute, ast.Subscript,
+        ast.Call, ast.Constant)
+    ):
+        text = "(%s)" % text
+    return "not %s" % text
+
 def _renamed(name, used):
     """Return the name to declare in s-reports, and whether it changed."""
     _new = name
@@ -729,6 +743,7 @@ class _Converter(object):
             return None
         _node = kdl.Node("records")
         _guessed = False
+        _guessed_as = {"list": [], "bool": []}
         _missing = []
         for (_name, _hints) in _fields.items():
             _member = _node.add(kdl.Node("member", _name))
@@ -751,25 +766,35 @@ class _Converter(object):
                 if _kind is None:
                     _kind = "bool" if scope.names.only_tested(_name) \
                         else "string"
+                if _kind in _guessed_as:
+                    _guessed_as[_kind].append(_name)
             if _kind != "string":
                 _member.set("type", _kind)
             # The samples may lack the nulls that a test for one expects.
-            # A field tested for truth may well be null, unless it holds
-            # a truth value and nothing tests it for None.
-            if _nullable or ("nullable" in _hints) \
-            or (("truth" in _hints) and (_kind != "bool")):
+            # A field tested for truth may well be null, and a null
+            # tests false, so declaring it nullable costs nothing.
+            if _nullable or ("nullable" in _hints) or ("truth" in _hints):
                 _member.set("nullable", True)
         if _missing:
             self.note("%s/records" % scope.path, "the sample data has no "
                 "values for %s" % ", ".join(_missing), _node)
         if _guessed:
-            self.note("%s/records" % scope.path, "the types of these fields "
-                "are guessed from how the expressions use them: a field "
-                "they iterate over is a list, and one they only test for "
-                "truth, or for None as well, is a bool. A field they test "
-                "for None is nullable, and so is one they test for truth "
-                "that is not a bool: check them against the data, and mark "
-                "the other fields that can be null nullable", _node)
+            # A string iterates and a number tests true too, so the fields
+            # these guesses make lists and bools are named for checking.
+            _message = "the types of these fields are guessed from how " \
+                "the expressions use them."
+            if _guessed_as["list"]:
+                _message += " A field they iterate over is a list: %s. " \
+                    "A string iterates too, by its characters." \
+                    % ", ".join(_guessed_as["list"])
+            if _guessed_as["bool"]:
+                _message += " A field they only test for truth, or for None " \
+                    "as well, is a bool: %s. A number or a string is tested " \
+                    "for truth too." % ", ".join(_guessed_as["bool"])
+            _message += " A field they test for None or for truth is " \
+                "nullable. Check them against the data, and mark the other " \
+                "fields that can be null nullable"
+            self.note("%s/records" % scope.path, _message, _node)
         return _node
 
     # -- layouts ---------------------------------------------------------
@@ -889,7 +914,7 @@ class _Converter(object):
             _columns_node.blank = True
             _columns_node.set("count", 1)
         # A band of the layout keeps the layout's styles and width
-        # on a block of one column.
+        # on a block of one column that has no styles of its own.
         for (_kind, _child) in _repeated:
             _columns_node.add(self.section(_child, _kind, context))
         _group = element.find("group")
@@ -908,9 +933,11 @@ class _Converter(object):
         of one column is drawn on every page the subreport prints on,
         except that a footer is not drawn on the last one.  So the header
         and the footer move to such a block: the layout's own, where it
-        has one column and no band of that kind, or a new one, where
-        the layout has no columns.  Otherwise a header becomes a title
-        and a footer a summary, where the layout has none.
+        has one column, no band of that kind, and no styles, or a new
+        one, where the layout has no columns.  s-reports applies the
+        styles of a block to its bands, and PythonReports did not apply
+        them to the page header and footer.  Otherwise a header becomes
+        a title and a footer a summary, where the layout has none.
 
         Parameters:
             element: the embedded element.
@@ -932,6 +959,7 @@ class _Converter(object):
                 _path = "%s/%s" % (context.path, _kind)
                 if (_columns is None) or ((_count == 1)
                     and (_columns.find(_kind) is None)
+                    and (_columns.find("style") is None)
                 ):
                     self.note(_path, "an inline subreport has no %s "
                         "in s-reports: the %s is on a block of one column, "
@@ -944,8 +972,11 @@ class _Converter(object):
                 _new = "title" if _kind == "header" else "summary"
                 if _count != 1:
                     _reason = "the layout has %i columns" % _count
-                else:
+                elif _columns.find(_kind) is not None:
                     _reason = "its columns have a %s already" % _kind
+                else:
+                    _reason = "its columns have styles, which s-reports " \
+                        "would apply to the %s" % _kind
                 if _new in _kinds:
                     self.note(_path, "an inline subreport has no %s "
                         "in s-reports, %s, and the layout has a %s already: "
@@ -1103,8 +1134,9 @@ class _Converter(object):
         if _printwhen:
             _node.set("printwhen", _printwhen)
         _node.children.extend(self.styles(element, _section))
+        _guarded = []
         for _child in element.findall("eject"):
-            _node.add(self.eject(_child, _path))
+            _node.add(self.eject(_child, _path, _guarded))
         _outlines = element.findall("outline")
         if len(_outlines) > 1:
             self.note(_path, "PythonReports makes an entry for every outline "
@@ -1188,7 +1220,7 @@ class _Converter(object):
                 _rv = max(_rv, _ypos + 1 - _height)
         return _rv if _rv > _reach + 0.0005 else 0
 
-    def eject(self, element, path):
+    def eject(self, element, path, guarded):
         """Return the node of an eject element.
 
         PythonReports skips a page eject while the page holds nothing,
@@ -1196,6 +1228,20 @@ class _Converter(object):
         eject that has no require is made to wait for something on the
         page, or it would leave a blank page wherever another eject
         has just begun one.
+
+        Both engines select the first eject of a band whose when holds,
+        and stop there.  On an empty page, s-reports goes past a
+        page eject that waits, where PythonReports stopped at it.
+        So an eject after one is given the negation of that eject's when,
+        and one after a page eject that has no when is commented out:
+        PythonReports never gets to it.
+
+        Parameters:
+            element: the eject element.
+            path: the path of its band, for the notes.
+            guarded: the converted when of each page eject of the band
+                before this one that was made to wait, or None where it
+                had no when.  This eject's is added where it is one.
 
         """
         _node = kdl.Node("eject")
@@ -1206,13 +1252,31 @@ class _Converter(object):
         if element.get("when") and not _is_true(element.get("when")):
             _when = self.expr_text(path, element.get("when"), _node,
                 hint="truth")
+        _own = _when
+        if None in guarded:
+            _node.disabled = True
+            self.note(path, "PythonReports never gets to this eject: a page "
+                "eject before it has no when, and the search stops there. "
+                "In s-reports, that eject waits for something on the page, "
+                "and this one would be selected on an empty page, so it is "
+                "commented out", _node)
+        elif guarded:
+            _negated = [_negation(_text) for _text in guarded]
+            _when = _conjunction(*([] if _when is None else [_when])
+                + _negated)
+            self.note(path, "PythonReports stops at an eject before this one "
+                "even on an empty page, where s-reports, as that eject waits "
+                "for something on the page, goes on to this one: %s in when "
+                "keeps it from being selected there"
+                % " and ".join(_negated), _node)
         _require = (element.get("require") or "").strip()
-        if (_type == "page") and not _require:
+        if (_type == "page") and not (_require or _node.disabled):
             _guard = "VERTICAL_POSITION > 0"
             _when = _guard if _when is None else _conjunction(_when, _guard)
             self.note(path, "PythonReports skips a page eject on a page that "
                 "holds nothing yet, and s-reports obeys it: %s in when "
                 "keeps it from ejecting an empty page" % _guard, _node)
+            guarded.append(_own)
         if _when is not None:
             _node.set("when", _when)
         if _require:

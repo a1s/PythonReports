@@ -107,6 +107,13 @@ _ITERATING = {
     "zip": None,
 }
 
+# Tests of a string that are made of a character more often than of
+# a word.  A comprehension that calls one on its loop variable iterates
+# over the characters of a string.  Other string methods, such as strip
+# or upper, are as common on the items of a list of strings.
+_TEXT_METHODS = frozenset(("isalnum", "isalpha", "isascii", "isdecimal",
+    "isdigit", "islower", "isnumeric", "isprintable", "isspace", "isupper"))
+
 # Attributes of a datetime value, which hint at a record field's type.
 _TIME_ATTRIBUTES = frozenset(("year", "month", "day", "hour", "minute",
     "second", "microsecond", "date", "time", "weekday", "isoweekday",
@@ -376,6 +383,25 @@ def _iterated(node):
         return list(node.args)
     return [node.args[_idx] for _idx in _positions if _idx < len(node.args)]
 
+def _holds_text(node, target):
+    """Return True if a comprehension tests a target as a character.
+
+    Parameters:
+        node: the comprehension.
+        target: the target of one of its generators.
+
+    """
+    if not isinstance(target, ast.Name):
+        return False
+    for _item in ast.walk(node):
+        if isinstance(_item, ast.Call) \
+        and isinstance(_item.func, ast.Attribute) \
+        and isinstance(_item.func.value, ast.Name) \
+        and (_item.func.value.id == target.id) \
+        and (_item.func.attr in _TEXT_METHODS):
+            return True
+    return False
+
 def _dotted(node):
     """Return the dotted name an Attribute chain spells, or None."""
     _parts = []
@@ -593,6 +619,7 @@ class _Rewriter(ast.NodeTransformer):
         """Visit a comprehension with its targets bound.
 
         A record field that a comprehension iterates over is a list,
+        unless the comprehension tests what it gets from it as a character,
         and one that its conditions read as it is is tested for truth.
 
         """
@@ -603,7 +630,9 @@ class _Rewriter(ast.NodeTransformer):
                     _bound.add(_target.id)
         for _generator in node.generators:
             _iter = _generator.iter
-            if not (isinstance(_iter, ast.Name) and (_iter.id in _bound)):
+            if not ((isinstance(_iter, ast.Name) and (_iter.id in _bound))
+                or _holds_text(node, _generator.target)
+            ):
                 self.hint_values(_iter, "list")
         self.bound.append(_bound)
         try:

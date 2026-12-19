@@ -209,6 +209,20 @@ class ExpressionTests(unittest.TestCase):
             "request_items": ["list"], "left": ["list"], "right": ["list"],
             "sizes": ["list"], "one": [], "two": [], "rows": ["list"]})
 
+    def test_iterated_text(self):
+        _names = Names()
+        _translator = Translator(_names)
+        # The loop variable tested as a character: the field holds text.
+        _translator.translate("any(_ch.isdigit() for _ch in code)")
+        _translator.translate("[_ch for _ch in name if _ch.isupper()]")
+        # Methods that a list has as well tell nothing.
+        _translator.translate("[_item.count(0) for _item in rows]")
+        # Other string methods are as common on a list of strings.
+        _translator.translate("', '.join([_tag.strip() for _tag in tags])")
+        _translator.translate("[_line.upper() for _line in lines]")
+        self.assertEqual(_names.records, {"code": [], "name": [],
+            "rows": ["list"], "tags": ["list"], "lines": ["list"]})
+
     def test_truth_tests(self):
         _names = Names()
         _translator = Translator(_names)
@@ -360,6 +374,44 @@ RULES = """<report>
 </report>
 """
 
+EJECTS = """<report>
+ <font name="f" typeface="Arial" size="10" />
+ <layout width="220mm" height="300mm">
+  <style font="f" />
+  <detail><box height="12" />
+   <eject when="first" />
+   <eject type="column" when="second" />
+   <field expr="text"><box width="50" height="12" /></field>
+  </detail>
+  <summary><box height="12" />
+   <eject />
+   <eject type="column" when="third" />
+  </summary>
+ </layout>
+</report>
+"""
+
+STYLED_COLUMNS = """<report>
+ <font name="f" typeface="Arial" size="10" />
+ <font name="small" typeface="Arial" size="6" />
+ <layout width="220mm" height="300mm">
+  <style font="f" />
+  <embedded name="rows">
+   <header><box height="12" />
+    <field expr="'head'"><box width="50" height="12" /></field>
+   </header>
+   <columns count="1"><style font="small" /></columns>
+   <detail><box height="12" />
+    <field expr="text"><box width="50" height="12" /></field>
+   </detail>
+  </embedded>
+  <detail><box height="12" />
+   <subreport seq="1" embedded="rows" data="lines" />
+  </detail>
+ </layout>
+</report>
+"""
+
 class TemplateTests(unittest.TestCase):
 
     """Templates into s-reports templates"""
@@ -455,10 +507,41 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("barcode type=\"Code39\" expr=\"code\" "
             "paper=\"#FFFFFF\" left=10 ", _text)
         self.assertIn("left=200 width=89.2 halign=\"right\"", _text)
+        # A field tested for truth may be null, which tests false.
         for _name in ("urgent", "shown", "cito"):
-            self.assertIn("member \"%s\" type=\"bool\"\n" % _name, _text)
+            self.assertIn("member \"%s\" type=\"bool\" nullable=#true\n"
+                % _name, _text)
         self.assertIn("member \"lines\" type=\"list\"", _text)
         self.assertIn("member \"age\"\n", _text)
+        # The guesses to check are named.
+        self.assertTrue(any(("is a list: lines." in _note.message)
+            and ("is a bool: urgent, cito, shown." in _note.message)
+            for _note in _result.notes), _result.notes)
+        self.assertEqual(self.validate(_text), [])
+
+    def test_eject_selection(self):
+        _text = flat(template.convert(self.write("e.prt", EJECTS)).text)
+        # PythonReports stops at the first eject whose when holds,
+        # and does nothing on an empty page.
+        self.assertIn("eject when=\"first and VERTICAL_POSITION > 0\"\n",
+            _text)
+        self.assertIn("eject type=\"column\" when=\"second and not first\"\n",
+            _text)
+        # Never reached after a page eject that has no when.
+        self.assertIn("eject when=\"VERTICAL_POSITION > 0\"\n", _text)
+        self.assertIn("/-eject type=\"column\" when=\"third\"\n", _text)
+        self.assertEqual(self.validate(_text), [])
+
+    def test_styled_columns(self):
+        _result = template.convert(self.write("s.prt", STYLED_COLUMNS))
+        _text = flat(_result.text)
+        # s-reports would apply the styles of the block to the header.
+        _rows = _text[_text.index("embedded \"rows\""):
+            _text.index("subreport seq=1")]
+        self.assertIn("title height=12 {", _rows)
+        self.assertNotIn("header", _rows)
+        self.assertTrue(any("its columns have styles" in _note.message
+            for _note in _result.notes), _result.notes)
         self.assertEqual(self.validate(_text), [])
 
     def test_sakila(self):

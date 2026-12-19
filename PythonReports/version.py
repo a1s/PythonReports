@@ -2,7 +2,7 @@
 
 from datetime import date
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 __date__ = date(2026, 10, 24)
 __all__ = ["__version__", "__date__"]
 

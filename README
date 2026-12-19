@@ -120,9 +120,12 @@ with ``migrate:``.  These are the things to look at most often:
   test for truth, or for None as well, a bool.  A field they test
   for None is declared nullable, and so is one they test for truth
   that is not a bool.
-* Data.  s-reports reads its records from JSON rather than from
-  Python objects, so the program that built reports has to write
-  its data as JSON instead.
+* Data.  The s-reports command line reads records from JSON.
+  A program passes the records it gave PythonReports to
+  ``sr.api.build_records``: mappings, named tuples, dataclasses,
+  or other objects.  s-reports reads the attributes an object holds,
+  so a property does not run, and a relationship that an ORM has not
+  loaded is left out.  A time of day, bytes, and a set are refused.
 * Expressions.  s-reports evaluates Starlark rather than Python.
   The converter rewrites what has a Starlark counterpart, and notes
   what has none, such as names from ``import`` elements.

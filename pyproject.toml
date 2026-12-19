@@ -30,7 +30,7 @@ email = "pythonreports-users@lists.sourceforge.net"
 
 [project.optional-dependencies]
 # The printout converter of PythonReports.migrate builds s-reports printouts.
-sr = ["s-reports"]
+sr = ["s-reports>=0.4.0"]
 
 [project.scripts]
 pr2sr = "PythonReports.migrate.cli:main"

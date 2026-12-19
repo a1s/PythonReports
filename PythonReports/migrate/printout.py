@@ -29,7 +29,7 @@ What changes on the way:
 
 """
 
-__all__ = ["Conversion", "convert", "font_file"]
+__all__ = ["Conversion", "convert", "convert_tree", "font_file"]
 
 import datetime
 import math
@@ -38,7 +38,7 @@ from pathlib import Path
 
 from sr import meta
 from sr.errors import BuildWarning, NodePath
-from sr.fonts.face import open_face
+from sr.fonts.kept import kept_file
 from sr.fonts.resolve import Resolver
 from sr.image import read_header
 from sr.printout import model
@@ -88,7 +88,31 @@ def convert(path, build_time=None):
     if build_time is None:
         build_time = datetime.datetime.fromtimestamp(os.path.getmtime(path),
             datetime.timezone.utc)
-    return _Converter(path, _tree).run(build_time)
+    return convert_tree(_tree, build_time,
+        os.path.dirname(os.path.abspath(path)))
+
+def convert_tree(tree, build_time, basedir=None):
+    """Convert a printout that is loaded already.
+
+    A program that builds reports with PythonReports can convert
+    the printout the builder returns, without writing it to a file.
+    That also keeps the dimensions as the builder computed them:
+    a printout file holds them in whole points.
+
+    Parameters:
+        tree: PythonReports printout, as the builder returns it
+            or PythonReports.printout.load reads it.
+        build_time: what the header records as the time the report
+            was built, as a datetime.
+        basedir: the directory that image files with a relative name
+            are found in, before the basedir the printout names.
+            The default is the working directory.
+
+    Return value: a Conversion object.
+
+    """
+    return _Converter(tree, os.path.abspath(basedir or os.curdir)).run(
+        build_time)
 
 def _rounded(points):
     """Return points rounded as s-reports rounds them."""
@@ -170,8 +194,7 @@ class _Converter(object):
 
     """The conversion of one printout"""
 
-    def __init__(self, path, tree):
-        self.path = path
+    def __init__(self, tree, basedir):
         self.tree = tree
         self.root = tree.getroot()
         self.notes = []
@@ -181,7 +204,7 @@ class _Converter(object):
         self.data = {}
         self.data_names = {}
         self.resolver = None
-        self.basedir = os.path.dirname(os.path.abspath(path))
+        self.basedir = basedir
         if self.root.get("basedir"):
             self.basedir = os.path.join(self.basedir,
                 self.root.get("basedir"))
@@ -559,7 +582,9 @@ class _Converter(object):
         _found = font_file(_typeface, _bold, _italic)
         if _found is not None:
             (_path, _step) = _found
-            _face = open_face(_as_path(_path), 0)
+            # s-reports keeps the faces it opens for the process,
+            # for its builds and for the conversions after this one.
+            _face = kept_file(_as_path(_path)).face(0)
             if _step == "substitute":
                 self.warnings.append(BuildWarning("font", "PythonReports "
                     "has no face for the typeface %r and measured the text "

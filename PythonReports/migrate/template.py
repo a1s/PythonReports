@@ -44,6 +44,7 @@ import re
 import xml.etree.ElementTree as ET
 import zlib
 
+from PythonReports import barcode as pr_barcode
 from PythonReports import datatypes
 from PythonReports import template as prt
 from PythonReports.migrate import kdl
@@ -71,6 +72,21 @@ _DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}"
 
 # Element kinds that put marks on a page.
 BODY = ("field", "line", "rectangle", "image", "barcode")
+
+# Element kinds narrowed to end at the right edge of their band,
+# where PythonReports drew them past it and s-reports would refuse them.
+NARROWED = ("field", "image", "line", "rectangle")
+
+# The quiet zone s-reports gives each end of a 1-D bar code, in modules.
+SR_QUIET_MODULES = 10
+
+# The 1-D bar code types of PythonReports, mapped to their encoders,
+# which make the quiet zones PythonReports draws.
+_LINEAR = {
+    "Code128": pr_barcode.code128,
+    "Code39": pr_barcode.code39,
+    "2of5i": pr_barcode.code2of5i,
+}
 
 class Note(object):
 
@@ -265,6 +281,30 @@ def _is_true(text):
     """Return True if an expression is missing or the constant True."""
     return (text is None) or (text.strip() in ("", "True", "1"))
 
+def _tree_of(text):
+    """Return the expression tree of a converted expression, or None."""
+    try:
+        return ast.parse(text.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+
+def _conjunction(*texts):
+    """Return the converted expressions joined with and.
+
+    An operand is put in parentheses where and would bind it
+    otherwise: an or, a conditional, a lambda, or a text that
+    does not parse.
+
+    """
+    _parts = []
+    for _text in texts:
+        _tree = _tree_of(_text)
+        if (_tree is None) or isinstance(_tree, (ast.IfExp, ast.Lambda)) \
+        or (isinstance(_tree, ast.BoolOp) and isinstance(_tree.op, ast.Or)):
+            _text = "(%s)" % _text
+        _parts.append(_text)
+    return " and ".join(_parts)
+
 def _renamed(name, used):
     """Return the name to declare in s-reports, and whether it changed."""
     _new = name
@@ -339,6 +379,31 @@ def _span(position, size):
     if position < 0:
         return max(size - position, 0)
     return None
+
+def _inset(node, near, far, size, amount):
+    """Move the near edge of a box in by an amount, keeping the far edge.
+
+    The box is given along one axis by any two of the near edge,
+    the far edge, and the size, or by fewer, with a missing edge
+    at zero, as s-reports fills it in.  A size shrinks by the amount,
+    but not below zero.
+
+    Parameters:
+        node: the node holding the geometry.
+        near: the property of the edge that moves, as "left".
+        far: the property of the edge that stays, as "right".
+        size: the property of the size, as "width".
+        amount: how far the edge moves, in points.
+
+    """
+    _sized = node.has(size)
+    if _sized:
+        node.set(size, _rounded(max(_points(str(node.get(size))) - amount,
+            0)))
+    if node.has(near):
+        node.set(near, _rounded(_points(str(node.get(near))) + amount))
+    elif not (_sized and node.has(far)):
+        node.set(near, _rounded(amount))
 
 def _field_of(record, name):
     """Return a field of a sample record, mapping or object, or a marker."""
@@ -682,21 +747,29 @@ class _Converter(object):
                 _guessed = True
                 # A decimal holds whatever an int does, so it goes first.
                 _kind = ([_item for _item in ("datetime", "list", "object",
-                    "decimal", "int") if _item in _hints] + ["string"])[0]
+                    "decimal", "int") if _item in _hints] + [None])[0]
+                if _kind is None:
+                    _kind = "bool" if scope.names.only_tested(_name) \
+                        else "string"
             if _kind != "string":
                 _member.set("type", _kind)
             # The samples may lack the nulls that a test for one expects.
-            if _nullable or ("nullable" in _hints):
+            # A field tested for truth may well be null, unless it holds
+            # a truth value and nothing tests it for None.
+            if _nullable or ("nullable" in _hints) \
+            or (("truth" in _hints) and (_kind != "bool")):
                 _member.set("nullable", True)
         if _missing:
             self.note("%s/records" % scope.path, "the sample data has no "
                 "values for %s" % ", ".join(_missing), _node)
         if _guessed:
             self.note("%s/records" % scope.path, "the types of these fields "
-                "are guessed from how the expressions use them, and a field "
-                "they test for None or for truth is nullable: check them "
-                "against the data, and mark the other fields that can be "
-                "null nullable", _node)
+                "are guessed from how the expressions use them: a field "
+                "they iterate over is a list, and one they only test for "
+                "truth, or for None as well, is a bool. A field they test "
+                "for None is nullable, and so is one they test for truth "
+                "that is not a bool: check them against the data, and mark "
+                "the other fields that can be null nullable", _node)
         return _node
 
     # -- layouts ---------------------------------------------------------
@@ -798,16 +871,27 @@ class _Converter(object):
             _child = element.find(_kind)
             if _child is not None:
                 _sections.append((_kind, _child))
+        _repeated = []
         if inline:
-            _sections = self.inline_bands(_sections, context)
+            (_sections, _repeated) = self.inline_bands(element, _sections,
+                context)
         for (_kind, _child) in _sections:
             node.add(self.section(_child, _kind, context))
         _columns = element.find("columns")
         _inner = context
+        _columns_node = None
         if _columns is not None:
             (_columns_node, _width) = self.columns(_columns, context)
             node.add(_columns_node)
             _inner = context.wide(_width)
+        elif _repeated:
+            _columns_node = node.add(kdl.Node("columns"))
+            _columns_node.blank = True
+            _columns_node.set("count", 1)
+        # A band of the layout keeps the layout's styles and width
+        # on a block of one column.
+        for (_kind, _child) in _repeated:
+            _columns_node.add(self.section(_child, _kind, context))
         _group = element.find("group")
         if _group is not None:
             node.add(self.group(_group, _inner))
@@ -815,34 +899,66 @@ class _Converter(object):
         if _detail is not None:
             node.add(self.section(_detail, "detail", _inner))
 
-    def inline_bands(self, sections, context):
+    def inline_bands(self, element, sections, context):
         """Return the bands of an embedded layout as an inline one has them.
 
         PythonReports runs an embedded subreport inline, and lets it have
         a page header and footer of its own.  s-reports lets an inline
-        subreport have neither, so a header becomes a title and a footer
-        a summary, where the layout has none.
+        subreport have neither, but a header or a footer of a block
+        of one column is drawn on every page the subreport prints on,
+        except that a footer is not drawn on the last one.  So the header
+        and the footer move to such a block: the layout's own, where it
+        has one column and no band of that kind, or a new one, where
+        the layout has no columns.  Otherwise a header becomes a title
+        and a footer a summary, where the layout has none.
+
+        Parameters:
+            element: the embedded element.
+            sections: (kind, element) pairs of the layout's bands.
+            context: the context of the layout.
+
+        Return value: a pair of lists of (kind, element) pairs:
+        the bands of the layout, and those of its block of one column.
 
         """
         _kinds = dict(sections)
+        _columns = element.find("columns")
+        _count = None if _columns is None \
+            else int(datatypes.Integer(_columns.get("count")))
         _rv = []
+        _repeated = []
         for (_kind, _child) in sections:
             if _kind in ("header", "footer"):
-                _new = "title" if _kind == "header" else "summary"
                 _path = "%s/%s" % (context.path, _kind)
+                if (_columns is None) or ((_count == 1)
+                    and (_columns.find(_kind) is None)
+                ):
+                    self.note(_path, "an inline subreport has no %s "
+                        "in s-reports: the %s is on a block of one column, "
+                        "%s" % (_kind, _kind, "which repeats it on every "
+                        "page the subreport prints on" if _kind == "header"
+                        else "which draws it at the foot of every page the "
+                        "subreport prints on but the last"))
+                    _repeated.append((_kind, _child))
+                    continue
+                _new = "title" if _kind == "header" else "summary"
+                if _count != 1:
+                    _reason = "the layout has %i columns" % _count
+                else:
+                    _reason = "its columns have a %s already" % _kind
                 if _new in _kinds:
                     self.note(_path, "an inline subreport has no %s "
-                        "in s-reports, and the layout has a %s already: "
-                        "the %s is left out" % (_kind, _new, _kind))
+                        "in s-reports, %s, and the layout has a %s already: "
+                        "the %s is left out" % (_kind, _reason, _new, _kind))
                     continue
-                self.note(_path, "an inline subreport has no %s in s-reports: "
-                    "the %s became a %s, which prints once" % (_kind, _kind,
-                    _new))
+                self.note(_path, "an inline subreport has no %s in s-reports, "
+                    "and %s: the %s became a %s, which prints once"
+                    % (_kind, _reason, _kind, _new))
                 _kinds[_new] = _child
                 _rv.append((_new, _child))
             else:
                 _rv.append((_kind, _child))
-        return _rv
+        return (_rv, _repeated)
 
     def columns(self, element, context):
         """Return the columns node, and the width of a column."""
@@ -896,7 +1012,7 @@ class _Converter(object):
             _when = _style.get("when")
             if not _is_true(_when):
                 _node.set("when", self.expr_text(context.path,
-                    _when, _node, hint="nullable"))
+                    _when, _node, hint="truth"))
             if _style.get("font"):
                 _node.set("font", _style.get("font").strip())
             for _name in ("color", "bgcolor"):
@@ -926,10 +1042,9 @@ class _Converter(object):
             if not (_printwhen and _printwhen.strip()):
                 continue
             _when = _style.get("when")
-            # A record field tested for truth may well be null.
             _chain.append((None if _is_true(_when)
-                else self.expression(path, _when, node, hint="nullable"),
-                self.expression(path, _printwhen, node, hint="nullable")))
+                else self.expression(path, _when, node, hint="truth"),
+                self.expression(path, _printwhen, node, hint="truth")))
             if _is_true(_when):
                 break
         if not _chain:
@@ -1074,16 +1189,34 @@ class _Converter(object):
         return _rv if _rv > _reach + 0.0005 else 0
 
     def eject(self, element, path):
-        """Return the node of an eject element."""
+        """Return the node of an eject element.
+
+        PythonReports skips a page eject while the page holds nothing,
+        and s-reports obeys every eject whose when is true.  So a page
+        eject that has no require is made to wait for something on the
+        page, or it would leave a blank page wherever another eject
+        has just begun one.
+
+        """
         _node = kdl.Node("eject")
         _type = (element.get("type") or "page").strip()
         if _type != "page":
             _node.set("type", _type)
+        _when = None
         if element.get("when") and not _is_true(element.get("when")):
-            _node.set("when", self.expr_text(path, element.get("when"),
-                _node))
-        if element.get("require"):
-            _node.set("require", _dimension(element.get("require")))
+            _when = self.expr_text(path, element.get("when"), _node,
+                hint="truth")
+        _require = (element.get("require") or "").strip()
+        if (_type == "page") and not _require:
+            _guard = "VERTICAL_POSITION > 0"
+            _when = _guard if _when is None else _conjunction(_when, _guard)
+            self.note(path, "PythonReports skips a page eject on a page that "
+                "holds nothing yet, and s-reports obeys it: %s in when "
+                "keeps it from ejecting an empty page" % _guard, _node)
+        if _when is not None:
+            _node.set("when", _when)
+        if _require:
+            _node.set("require", _dimension(_require))
         return _node
 
     def outline(self, element, path):
@@ -1095,7 +1228,8 @@ class _Converter(object):
             _node.set("level", int(datatypes.Integer(_level)))
         for _name in ("name", "when"):
             if element.get(_name) and element.get(_name).strip():
-                _result = self.expression(path, element.get(_name), _node)
+                _result = self.expression(path, element.get(_name), _node,
+                    hint="truth" if _name == "when" else None)
                 _node.set(_name, _result.text)
                 if (_name == "name") and isinstance(_result.tree,
                     ast.Constant
@@ -1106,7 +1240,14 @@ class _Converter(object):
         return _node
 
     def subreport(self, element, path):
-        """Return the node of a subreport element."""
+        """Return the node of a subreport element.
+
+        PythonReports skips a subreport whose data are empty, and
+        s-reports runs it, title and summary, over no records.
+        So the data of a converted subreport are part of its when,
+        unless they are a list written out with something in it.
+
+        """
         _node = kdl.Node("subreport")
         _node.set("seq", int(datatypes.Integer(element.get("seq"))))
         _template = element.get("template")
@@ -1123,11 +1264,17 @@ class _Converter(object):
                 % (_template, _target), _node)
         else:
             _node.set("embedded", _embedded.strip())
-        _data = element.get("data")
-        _node.set("data", self.expr_text(path, _data, _node, hint="list"))
+        _data = self.expr_text(path, element.get("data"), _node, hint="list")
+        _node.set("data", _data)
+        _conditions = []
         if element.get("when") and not _is_true(element.get("when")):
-            _node.set("when", self.expr_text(path, element.get("when"),
-                _node))
+            _conditions.append(self.expr_text(path, element.get("when"),
+                _node, hint="truth"))
+        _tree = _tree_of(_data)
+        if not (isinstance(_tree, (ast.List, ast.Tuple)) and _tree.elts):
+            _conditions.append(_data)
+        if _conditions:
+            _node.set("when", _conjunction(*_conditions))
         _inline = bool(element.get("inline")) \
             and _boolean(element.get("inline"))
         _ownpageno = bool(element.get("ownpageno")) \
@@ -1155,7 +1302,9 @@ class _Converter(object):
         """Note an inline subreport whose template s-reports would refuse.
 
         PythonReports lets an inline subreport have a page header and
-        footer of its own; s-reports does not.
+        footer of its own; s-reports does not.  The template is converted
+        on its own, and may run on pages of its own elsewhere, so the
+        bands stay where they are, and the note says where they can go.
 
         """
         _file = os.path.join(os.path.dirname(os.path.abspath(self.path)),
@@ -1166,12 +1315,22 @@ class _Converter(object):
             return
         _bands = [_kind for _kind in ("header", "footer")
             if _layout.find(_kind) is not None]
-        if _bands:
-            self.note(path, "%s has a page %s, and s-reports refuses one in "
-                "a subreport that runs inline: take the %s out of the "
-                "converted template, or run the subreport on pages of "
-                "its own" % (template, " and ".join(_bands),
-                    " and ".join(_bands)), node)
+        if not _bands:
+            return
+        _message = "%s has a page %s, and s-reports refuses one in " \
+            "a subreport that runs inline: take the %s out of the " \
+            "converted template, or run the subreport on pages of " \
+            "its own." % (template, " and ".join(_bands),
+                " and ".join(_bands))
+        if "header" in _bands:
+            _message += " As the header of a columns count=1 block, " \
+                "a header repeats on every page the subreport prints on."
+        if "footer" in _bands:
+            _message += " A footer moved to such a block is not drawn " \
+                "on the last page the subreport prints on, and a " \
+                "\"Page N of M\" there takes N from the document and M from " \
+                "the page the subreport run ends on."
+        self.note(path, _message, node)
 
     # -- body elements ---------------------------------------------------
 
@@ -1195,6 +1354,8 @@ class _Converter(object):
         _converter(element, _node, context, path, _width)
         if element.tag == "field":
             self.field_height(element, _placed, _node, context, path)
+        elif element.tag == "barcode":
+            self.barcode_shift(element, _placed, _node, path)
         _node.props.extend(_placed.props)
         if element.tag != "xref":
             _printwhen = self.element_printwhen(element,
@@ -1273,6 +1434,10 @@ class _Converter(object):
         _xpos_text = _attrs.get("x") or "0"
         _width_text = _attrs.get("width") or "-1"
         (_xpos, _width) = (_points(_xpos_text), _points(_width_text))
+        _fitted = self.fitted_width(element, notes, context, path, _xpos,
+            _width)
+        if _fitted is not None:
+            (_width, _width_text) = (_fitted, str(_rounded(_fitted)))
         if _xpos >= 0:
             _left = _dimension(_xpos_text)
             if _width >= 0:
@@ -1378,6 +1543,99 @@ class _Converter(object):
                 if _valign != "top":
                     node.set("valign", _valign)
         return _known
+
+    def fitted_width(self, element, notes, context, path, left, width):
+        """Return the width of a box narrowed to end at its band's edge.
+
+        PythonReports draws a box that reaches past the right margin,
+        and s-reports refuses a mark that does.  A box with a left edge
+        and a width of its own that reaches past the right edge of its
+        band would reach past the margin: the band is as wide as the page
+        or a column of it, and the last column ends at the margin.
+        A field, an image, a line, or a rectangle is narrowed to end at
+        the band's edge, or commented out if nothing of it is left.
+        A bar code is left as it is: s-reports judges the symbol
+        and not its box, and how long the symbol is depends on the value.
+        Anything else is noted.  Inside an xref the container is the xref,
+        which ends anywhere, so nothing there is checked.
+
+        Parameters:
+            element: the template element.
+            notes: the node that gets the notes.
+            context: the context of the container.
+            path: where the element is, for notes.
+            left: the left edge of the box, in points.
+            width: the width of the box, in points.
+
+        Return value: the new width in points, or None to keep the box.
+
+        """
+        _kind = element.tag
+        _band = context.width
+        if (left < 0) or (width < 0) or (_band is None) \
+        or (context.kind is None) or (_kind == "barcode") \
+        or (left + width <= _band + 0.001):
+            return None
+        _excess = kdl.number(_rounded(left + width - _band))
+        _message = "the %s reaches %s pt past the right edge of its band, " \
+            "and s-reports refuses a mark past the margin" % (_kind, _excess)
+        if _kind not in NARROWED:
+            self.note(path, _message, notes)
+            return None
+        _width = _band - left
+        if _width < 0.001:
+            notes.disabled = True
+            self.note(path, "%s: nothing of it is inside the band, so it is "
+                "commented out" % _message, notes)
+            return None
+        self.note(path, "%s: it is %s pt wide rather than %s" % (_message,
+            kdl.number(_rounded(_width)), kdl.number(_rounded(width))), notes)
+        return _width
+
+    def barcode_shift(self, element, placed, node, path):
+        """Keep the bars of a 1-D bar code where PythonReports drew them.
+
+        PythonReports gives each end of a 1-D symbol a quiet zone of ten
+        modules, or wider for some types at a narrow module, in whole
+        modules; s-reports gives it ten.  Both engines place the symbol
+        in its box by the alignment along the coding direction, so where
+        the symbol is aligned to an edge of the box, its bars would start
+        closer to that edge.  That edge of the box moves in by the
+        difference, and the opposite edge stays where it was.
+
+        Parameters:
+            element: the barcode element.
+            placed: the node holding the geometry of the bar code.
+            node: the barcode node, for notes.
+            path: where the bar code is, for notes.
+
+        """
+        _code = _LINEAR.get((element.get("type") or "").strip())
+        if _code is None:
+            return
+        _module = float(element.get("module") or 10)
+        _modules = _code.add_qz((), _module)[0]
+        if _modules <= SR_QUIET_MODULES:
+            return
+        _box = element.find("box")
+        _attrs = {} if _box is None else _box.attrib
+        if element.get("vertical") and _boolean(element.get("vertical")):
+            _align = (_attrs.get("valign") or "bottom").strip()
+            _edges = {"top": ("top", "bottom", "height"),
+                "bottom": ("bottom", "top", "height")}
+        else:
+            _align = (_attrs.get("halign") or "left").strip()
+            _edges = {"left": ("left", "right", "width"),
+                "right": ("right", "left", "width")}
+        if _align not in _edges:
+            return
+        (_near, _far, _size) = _edges[_align]
+        _shift = _rounded((_modules - SR_QUIET_MODULES) * _module * 0.072)
+        _inset(placed, _near, _far, _size, _shift)
+        self.note(path, "PythonReports gives this symbol quiet zones of %i "
+            "modules, and s-reports of %i: the %s edge of the box is %s pt "
+            "further in, so that the bars start where they did" % (_modules,
+            SR_QUIET_MODULES, _near, kdl.number(_shift)), node)
 
     def xref_height(self, element):
         """Return the height of what an xref holds, where boxes say it.
